@@ -1,0 +1,15 @@
+gradio>=5.0.0
+spaces>=0.30.0
+telethon>=1.36.0
+httpx>=0.27.0
+aiohttp>=3.9.0
+python-dotenv>=1.0.1
+beautifulsoup4>=4.12.3
+lxml>=5.2.0
+pypdf>=5.0.0
+pandas>=2.2.0
+numpy>=2.0.0
+scipy>=1.13.0
+duckdb>=1.0.0
+sympy>=1.13.0
+pillow>=10.3.0
