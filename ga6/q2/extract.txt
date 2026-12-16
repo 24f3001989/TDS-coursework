@@ -1,0 +1,5 @@
+Automated Playwright Chromium extraction for GA6 Q2 (no secrets/tokens stored):
+1. Open authenticated /questionData page in headless Chromium.
+2. Inspect runtime chart data (Chart.js / ECharts / Highcharts / Plotly / DOM / SVG) and sweep interactive hover tooltips across chart elements.
+3. Normalize date codes to whole-dollar integers, sort keys, and write report.json.
+Method used in this run: bitmap-png-ocr
