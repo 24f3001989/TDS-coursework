@@ -13,9 +13,11 @@ from typing import Any, Callable, Awaitable, Optional
 import httpx
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
-GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_BASE = "https://api.groq.com/openai/v1"
+GROQ_URL = f"{GROQ_BASE}/chat/completions"
 
 _EXCLUDED_MODEL_RE = re.compile(r"(tts|image|embedding|aqa|robotics|computer-use|audio|imagen|veo)", re.I)
+_EXCLUDED_GROQ_RE = re.compile(r"(whisper|tts|guard|safeguard|orpheus|allam|playai|canopylabs)", re.I)
 
 ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 ProgressCallback = Callable[[str], None]
@@ -43,6 +45,7 @@ class SolverResult:
     provider: str
     model: str
     steps: int
+    target_chat: str = "source"
 
 
 def _normalize_gemini_model(name: str) -> str:
@@ -221,6 +224,15 @@ class GeminiToolClient:
                         provider="gemini",
                         model=model,
                         steps=step,
+                        target_chat=str(args.get("target_chat") or "source").strip().lower(),
+                    )
+                if name == "defer_for_p2_group":
+                    return SolverResult(
+                        answer="__DEFER_P2__",
+                        reasoning=str(args.get("reason") or "").strip(),
+                        provider="gemini",
+                        model=model,
+                        steps=step,
                     )
                 tool_out = await execute_tool(name, args)
                 response_parts.append(
@@ -283,12 +295,170 @@ class GeminiToolClient:
             raise ProviderUnavailableError(last_err)
 
 
+def rank_groq_models(models_payload: list[dict[str, Any]]) -> list[str]:
+    """Return active Groq chat models ordered by tool-use reliability."""
+    eligible: list[str] = []
+    for entry in models_payload:
+        mid = str(entry.get("id") or "").strip()
+        if not mid or _EXCLUDED_GROQ_RE.search(mid):
+            continue
+        if entry.get("active", True):
+            eligible.append(mid)
+
+    if not eligible:
+        return []
+
+    preferences = (
+        r"^llama-3\.3-70b-versatile$",
+        r"llama-3\.3.*70b",
+        r"openai/gpt-oss-120b",
+        r"openai/gpt-oss-20b",
+        r"meta-llama/llama-4",
+        r"llama-3\.1-8b-instant",
+        r"qwen/qwen3-32b",
+        r"70b",
+        r"llama",
+    )
+    ranked: list[str] = []
+    for pat in preferences:
+        for mid in eligible:
+            if mid not in ranked and re.search(pat, mid, re.I):
+                ranked.append(mid)
+    for mid in eligible:
+        if mid not in ranked:
+            ranked.append(mid)
+    return ranked
+
+
+async def discover_groq_models(api_key: str, client: Optional[httpx.AsyncClient] = None) -> list[str]:
+    """Query Groq /openai/v1/models and return ranked eligible chat models."""
+    own_client = client is None
+    http = client or httpx.AsyncClient(timeout=20)
+    try:
+        res = await http.get(f"{GROQ_BASE}/models", headers={"Authorization": f"Bearer {api_key}"})
+        if res.status_code >= 400:
+            raise ProviderUnavailableError(f"Groq model discovery failed: HTTP {res.status_code}")
+        models = res.json().get("data") or []
+        ranked = rank_groq_models(models)
+        if not ranked:
+            raise ProviderUnavailableError("No eligible Groq chat model found")
+        return ranked
+    finally:
+        if own_client:
+            await http.aclose()
+
+
 class GroqToolClient:
-    """Groq OpenAI-compatible REST fallback client with tool calling."""
+    """Groq OpenAI-compatible REST fallback client with tool calling and model auto-discovery."""
 
     def __init__(self, api_key: str, model: str = "llama-3.3-70b-versatile") -> None:
         self.api_key = api_key
-        self.model = model or "llama-3.3-70b-versatile"
+        self.model = (model or "").strip()
+
+    async def _run_with_model(
+        self,
+        *,
+        client: httpx.AsyncClient,
+        model: str,
+        system_prompt: str,
+        prompt_text: str,
+        oai_tools: list[dict[str, Any]],
+        execute_tool: ToolExecutor,
+        max_steps: int,
+        on_progress: Optional[ProgressCallback] = None,
+    ) -> SolverResult:
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt_text},
+        ]
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        for step in range(1, max_steps + 1):
+            if on_progress:
+                on_progress(f"[groq] {model} step {step}/{max_steps}...")
+            payload = {
+                "model": model,
+                "messages": messages,
+                "tools": oai_tools,
+                "tool_choice": "auto",
+                "temperature": 0.1,
+            }
+            res = await client.post(GROQ_URL, headers=headers, json=payload)
+            if res.status_code in {404, 429, 500, 502, 503, 504}:
+                raise ProviderUnavailableError(f"Groq {model} HTTP {res.status_code}")
+            if res.status_code == 400 and any(
+                hint in res.text.lower()
+                for hint in ("tool calling", "tool_use_failed", "model_not_found", "not supported")
+            ):
+                raise ProviderUnavailableError(f"Groq {model} tool/model error HTTP 400")
+            if res.status_code >= 400:
+                raise ProviderUnavailableError(f"Groq HTTP {res.status_code}: {res.text[:200]}")
+
+            msg = (res.json().get("choices") or [{}])[0].get("message") or {}
+            tool_calls = msg.get("tool_calls") or []
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    **({"tool_calls": tool_calls} if tool_calls else {}),
+                }
+            )
+
+            if not tool_calls:
+                text = str(msg.get("content") or "").strip()
+                if text:
+                    return SolverResult(
+                        answer=text,
+                        reasoning="Direct model response",
+                        provider="groq",
+                        model=model,
+                        steps=step,
+                    )
+                if step < max_steps:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "Continue: call `final_answer` (or `defer_for_p2_group` if waiting for teammates) now.",
+                        }
+                    )
+                    continue
+                raise ProviderUnavailableError("Groq returned empty message")
+
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = str(fn.get("name") or "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                except json.JSONDecodeError:
+                    args = {}
+
+                if name == "final_answer":
+                    return SolverResult(
+                        answer=str(args.get("answer") or "").strip(),
+                        reasoning=str(args.get("reasoning") or "").strip(),
+                        provider="groq",
+                        model=model,
+                        steps=step,
+                        target_chat=str(args.get("target_chat") or "source").strip().lower(),
+                    )
+                if name == "defer_for_p2_group":
+                    return SolverResult(
+                        answer="__DEFER_P2__",
+                        reasoning=str(args.get("reason") or "").strip(),
+                        provider="groq",
+                        model=model,
+                        steps=step,
+                    )
+                tool_out = await execute_tool(name, args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or f"call_{step}_{name}",
+                        "content": json.dumps(tool_out, ensure_ascii=False),
+                    }
+                )
+
+        raise ProviderUnavailableError(f"Groq exceeded max_steps={max_steps} without final_answer")
 
     async def run_tool_loop(
         self,
@@ -318,78 +488,30 @@ class GroqToolClient:
             names = ", ".join(p.name for p in image_paths)
             prompt_text += f"\n\n[Note: image attachments saved in workspace: {names}. Inspect via python if needed.]"
 
-        messages: list[dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": prompt_text},
-        ]
-
-        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         async with httpx.AsyncClient(timeout=min(30.0, max(10.0, timeout_seconds))) as client:
-            for step in range(1, max_steps + 1):
-                if on_progress:
-                    on_progress(f"[groq] {self.model} step {step}/{max_steps}...")
-                payload = {
-                    "model": self.model,
-                    "messages": messages,
-                    "tools": oai_tools,
-                    "tool_choice": "auto",
-                    "temperature": 0.1,
-                }
-                res = await client.post(GROQ_URL, headers=headers, json=payload)
-                if res.status_code in {429, 500, 502, 503, 504}:
-                    raise ProviderUnavailableError(f"Groq transient/rate-limit HTTP {res.status_code}")
-                if res.status_code >= 400:
-                    raise ProviderUnavailableError(f"Groq HTTP {res.status_code}: {res.text[:200]}")
-
-                msg = (res.json().get("choices") or [{}])[0].get("message") or {}
-                tool_calls = msg.get("tool_calls") or []
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": msg.get("content") or "",
-                        **({"tool_calls": tool_calls} if tool_calls else {}),
-                    }
-                )
-
-                if not tool_calls:
-                    text = str(msg.get("content") or "").strip()
-                    if text:
-                        return SolverResult(
-                            answer=text,
-                            reasoning="Direct model response",
-                            provider="groq",
-                            model=self.model,
-                            steps=step,
-                        )
-                    raise ProviderUnavailableError("Groq returned empty message")
-
-                for tc in tool_calls:
-                    fn = tc.get("function") or {}
-                    name = str(fn.get("name") or "")
-                    raw_args = fn.get("arguments") or "{}"
-                    try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                    except json.JSONDecodeError:
-                        args = {}
-
-                    if name == "final_answer":
-                        return SolverResult(
-                            answer=str(args.get("answer") or "").strip(),
-                            reasoning=str(args.get("reasoning") or "").strip(),
-                            provider="groq",
-                            model=self.model,
-                            steps=step,
-                        )
-                    tool_out = await execute_tool(name, args)
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "tool_call_id": tc.get("id") or f"call_{step}_{name}",
-                            "content": json.dumps(tool_out, ensure_ascii=False),
-                        }
+            discovered = await discover_groq_models(self.api_key, client=client)
+            candidates = ([self.model] if self.model else []) + [m for m in discovered if m != self.model]
+            last_err = "no_groq_models"
+            for model in candidates[:4]:
+                try:
+                    result = await self._run_with_model(
+                        client=client,
+                        model=model,
+                        system_prompt=system_prompt,
+                        prompt_text=prompt_text,
+                        oai_tools=oai_tools,
+                        execute_tool=execute_tool,
+                        max_steps=max_steps,
+                        on_progress=on_progress,
                     )
-
-        raise ProviderUnavailableError(f"Groq exceeded max_steps={max_steps} without final_answer")
+                    self.model = model
+                    return result
+                except ProviderUnavailableError as exc:
+                    last_err = str(exc)
+                    if on_progress:
+                        on_progress(f"[groq] switching model after error: {last_err}")
+                    continue
+            raise ProviderUnavailableError(last_err)
 
 
 async def classify_message_with_llm(
@@ -413,34 +535,37 @@ async def classify_message_with_llm(
     if gemini_key:
         try:
             async with httpx.AsyncClient(timeout=20) as client:
-                model = _normalize_gemini_model(gemini_model) if gemini_model else await discover_gemini_model(gemini_key, client)
-                res = await client.post(
-                    f"{GEMINI_BASE}/{model}:generateContent",
-                    params={"key": gemini_key},
-                    json={
-                        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                        "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0},
-                    },
-                )
-                if res.status_code == 200:
-                    return res.json()["candidates"][0]["content"]["parts"][0]["text"]
+                models = ([_normalize_gemini_model(gemini_model)] if gemini_model else []) + await discover_gemini_models(gemini_key, client)
+                for model in dict.fromkeys(models[:3]):
+                    res = await client.post(
+                        f"{GEMINI_BASE}/{model}:generateContent",
+                        params={"key": gemini_key},
+                        json={
+                            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.0},
+                        },
+                    )
+                    if res.status_code == 200:
+                        return res.json()["candidates"][0]["content"]["parts"][0]["text"]
         except Exception:
             pass
 
     if groq_key:
         try:
             async with httpx.AsyncClient(timeout=20) as client:
-                res = await client.post(
-                    GROQ_URL,
-                    headers={"Authorization": f"Bearer {groq_key}"},
-                    json={
-                        "model": groq_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.0,
-                    },
-                )
-                if res.status_code == 200:
-                    return res.json()["choices"][0]["message"]["content"]
+                models = ([groq_model] if groq_model else []) + await discover_groq_models(groq_key, client)
+                for model in dict.fromkeys(models[:3]):
+                    res = await client.post(
+                        GROQ_URL,
+                        headers={"Authorization": f"Bearer {groq_key}"},
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.0,
+                        },
+                    )
+                    if res.status_code == 200:
+                        return res.json()["choices"][0]["message"]["content"]
         except Exception:
             pass
 

@@ -20,11 +20,11 @@ async def main() -> None:
         print(f"TELEGRAM_SESSION_STRING={session_str}")
         print(f"Logged in as: {me.first_name} (user_id={me.id})")
 
-        print("\n=== Your private groups (use a 1-member group for TDS_LOGS_GROUP_ID) ===")
-        async for dialog in client.iter_dialogs(limit=40):
+        print("\n=== Your groups (1-member -> TDS_LOGS_GROUP_ID, 4-member P2 group -> TDS_P2_GROUP_ID) ===")
+        async for dialog in client.iter_dialogs(limit=50):
             if dialog.is_group:
                 try:
-                    parts = await client.get_participants(dialog.entity, limit=3)
+                    parts = await client.get_participants(dialog.entity, limit=10)
                     print(f"- {dialog.name!r} | chat_id={dialog.id} | members={len(parts)}")
                 except Exception:
                     print(f"- {dialog.name!r} | chat_id={dialog.id}")

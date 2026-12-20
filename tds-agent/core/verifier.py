@@ -26,19 +26,29 @@ def _strip_wrapping_fences(text: str) -> str:
     return s
 
 
-def format_submission_text(raw_answer: str, submission_prefix: Optional[str]) -> str:
-    """Idempotently prepend `/answer <slug>` or `/test_agent` without duplicating it."""
+def format_submission_text(
+    raw_answer: str,
+    submission_prefix: Optional[str],
+    mention_bot: str = "",
+) -> str:
+    """Idempotently prepend `/answer <slug>` (or `/answer@bot <slug>`) without duplicating it."""
     ans = _strip_wrapping_fences(raw_answer)
     prefix = (submission_prefix or "").strip()
     if not prefix:
         return ans
 
-    # Check if the model already included the exact command prefix
+    mention = mention_bot.strip().lstrip("@")
+    if mention and prefix.lower().startswith("/answer ") and "@" not in prefix.split()[0]:
+        prefix = f"/answer@{mention} " + prefix[len("/answer ") :]
+
+    if mention and ans.lower().startswith("/answer "):
+        ans = f"/answer@{mention} " + ans[len("/answer ") :]
+
     lower_ans = ans.lower()
     lower_prefix = prefix.lower()
     if lower_ans.startswith(lower_prefix + " ") or lower_ans == lower_prefix:
         return ans
-    if lower_ans.startswith("/answer ") or lower_ans.startswith("/test_agent "):
+    if lower_ans.startswith("/answer ") or lower_ans.startswith("/answer@") or lower_ans.startswith("/test_agent "):
         return ans
     return f"{prefix} {ans}".strip()
 

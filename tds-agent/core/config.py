@@ -23,6 +23,13 @@ def _parse_optional_int(val: str | None) -> Optional[int]:
     return int(s)
 
 
+def _parse_csv_lower(val: str | None, default: tuple[str, ...]) -> tuple[str, ...]:
+    if val is None:
+        return default
+    items = tuple(part.strip().lower() for part in val.split(",") if part.strip())
+    return items
+
+
 @dataclass(frozen=True)
 class AgentConfig:
     """Validated runtime settings for the Telethon listener and LLM solver."""
@@ -45,6 +52,7 @@ class AgentConfig:
     max_task_seconds: float
     discovery_interval_seconds: float
     coalesce_window_seconds: float
+    skip_titles: tuple[str, ...] = ("participation guess", "form a group", "attendance")
 
     @classmethod
     def from_env(cls, env_file: Optional[Path] = None) -> "AgentConfig":
@@ -76,6 +84,10 @@ class AgentConfig:
             max_task_seconds=float(os.environ.get("MAX_TASK_SECONDS", "360") or "360"),
             discovery_interval_seconds=float(os.environ.get("DISCOVERY_INTERVAL_SECONDS", "900") or "900"),
             coalesce_window_seconds=float(os.environ.get("COALESCE_WINDOW_SECONDS", "1.5") or "1.5"),
+            skip_titles=_parse_csv_lower(
+                os.environ.get("SKIP_TITLES"),
+                ("participation guess", "form a group", "attendance"),
+            ),
         )
 
     def registered_secrets(self) -> tuple[str, ...]:

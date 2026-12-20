@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import tempfile
 import time
@@ -16,7 +17,8 @@ from telethon.sessions import StringSession
 from core.config import AgentConfig
 from core.llm_providers import classify_message_with_llm
 from core.owner_commands import OwnerCommandRunner
-from core.solver import TaskSolver
+from core.solver import P2ShareGuard, TaskSolver
+from core.verifier import format_submission_text
 from kit.lifecycle_store import LifecycleStore, PROTECTED_QUESTION_STATES
 from kit.protocol_classifier import (
     ActionDecision,
@@ -58,7 +60,9 @@ class TelegramGateway:
             config.telegram_api_hash,
         )
         self.me_id: int = 0
+        self.me_name: str = ""
         self.bot_id: int = 0
+        self.bot_username: str = ""
         self.policy: Optional[TelegramChatPolicy] = None
         self.task_chats: frozenset[int] = frozenset()
         self.owner_runner: Optional[OwnerCommandRunner] = None
@@ -66,13 +70,45 @@ class TelegramGateway:
         self._coalesce_buffer: dict[int, list[Any]] = {}
         self._coalesce_timers: dict[int, asyncio.Task] = {}
         self._last_discovery_epoch: float = 0.0
+        self._notified_manual_titles: set[str] = set()
+        self.p2_share_guard = P2ShareGuard(max_sends_per_task=3, cooldown_seconds=45.0)
+        self._dm_handoff_epochs: dict[str, float] = {}
+        self._notified_defer_keys: set[str] = set()
+        self._p2_wake_timer: Optional[asyncio.Task] = None
         self._stop_event = asyncio.Event()
+
+    def _is_private_chat_redirect_prompt(self, chat_id: int, text: str) -> bool:
+        """Detect P2 group broadcasts telling each member to open the task in private DM."""
+        if self.config.tds_p2_group_id is None or chat_id != self.config.tds_p2_group_id:
+            return False
+        return bool(
+            re.search(r"(?i)open\s+this\s+(?:question|task)\s+in\s+a\s+private\s+chat\s+with\s+me", text or "")
+        )
+
+    @staticmethod
+    def _is_submit_in_p2_redirect(text: str) -> bool:
+        """Detect bot feedback telling us a DM answer must be submitted in the P2 group."""
+        return bool(
+            re.match(r"^\s*(?:please\s+)?submit\s+(?:this\s+|your\s+answer\s+)?in\s+(?:your\s+)?p2\s+group[.!\s]*$", text or "", re.I)
+        )
+
+    def _is_manual_only_task(self, title: Optional[str], text: str) -> bool:
+        hay_title = (title or "").strip().lower()
+        hay_text = (text or "").strip().lower()
+        for pat in self.config.skip_titles:
+            if pat and (pat in hay_title or pat in hay_text):
+                return True
+        return any(
+            cue in hay_text
+            for cue in ("your insurance locks", "tap play to use the app")
+        )
 
     def runtime_status(self) -> dict[str, Any]:
         return {
             "paused": self.store.is_paused(),
             "dry_run": self.config.dry_run,
             "bot_id": self.bot_id,
+            "p2_group_id": self.config.tds_p2_group_id,
             "connected": self.client.is_connected(),
         }
 
@@ -118,10 +154,12 @@ class TelegramGateway:
 
         me = await self.client.get_me()
         self.me_id = int(me.id)
+        self.me_name = f"{getattr(me, 'first_name', '') or ''} {getattr(me, 'last_name', '') or ''}".strip()
 
         bot_ref: Any = int(self.config.tds_bot_ref) if self.config.tds_bot_ref.lstrip("-").isdigit() else self.config.tds_bot_ref
         bot_entity = await self.client.get_entity(bot_ref)
         self.bot_id = int(bot_entity.id)
+        self.bot_username = getattr(bot_entity, "username", "") or ""
 
         p2_id = self.config.tds_p2_group_id if self.config.tds_p2_group_id is not None else -999999999999
         if p2_id in {self.bot_id, self.config.tds_logs_group_id}:
@@ -142,6 +180,9 @@ class TelegramGateway:
         participants = await self.client.get_participants(self.config.tds_logs_group_id)
         self.policy.verify_logs_membership([int(p.id) for p in participants], self.me_id)
 
+        if self.config.tds_p2_group_id is not None:
+            await self.client.get_entity(self.config.tds_p2_group_id)
+
         self.owner_runner = OwnerCommandRunner(
             store=self.store,
             dry_run=self.config.dry_run,
@@ -149,12 +190,30 @@ class TelegramGateway:
             cancel_active_tasks=self._cancel_active_tasks,
             project_root=self.project_root,
             registered_secrets=self.secrets,
+            list_groups=self._format_groups_summary,
         )
 
         self.client.add_event_handler(self._on_new_message, events.NewMessage())
         await self._send_private_log(
-            f"TDS Agent started | bot_id={self.bot_id} | dry_run={self.config.dry_run} | paused={self.store.is_paused()}"
+            f"TDS Agent started | bot_id={self.bot_id} | p2_group_id={self.config.tds_p2_group_id} "
+            f"| dry_run={self.config.dry_run} | paused={self.store.is_paused()}"
         )
+        if self.config.tds_p2_group_id is None:
+            await self._send_private_log(
+                "TDS_P2_GROUP_ID is not set yet. Send `!status groups` or pick your 4-member group below:\n"
+                + await self._format_groups_summary()
+            )
+
+    async def _format_groups_summary(self) -> str:
+        lines: list[str] = []
+        async for dialog in self.client.iter_dialogs(limit=50):
+            if dialog.is_group:
+                try:
+                    parts = await self.client.get_participants(dialog.entity, limit=10)
+                    lines.append(f"- {dialog.name!r} | chat_id={dialog.id} | members={len(parts)}")
+                except Exception:
+                    lines.append(f"- {dialog.name!r} | chat_id={dialog.id}")
+        return "Your Telegram groups:\n" + ("\n".join(lines[:20]) if lines else "(none found)")
 
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
         msg = event.message
@@ -180,7 +239,18 @@ class TelegramGateway:
                     await self._send_private_log(reply)
             return
 
-        # 2. Strict incoming bot message guard
+        # 2. Event-driven P2 group watcher: teammate messages wake waiting P2 tasks silently
+        if (
+            self.config.tds_p2_group_id is not None
+            and chat_id == self.config.tds_p2_group_id
+            and sender_id != self.me_id
+            and not is_fwd
+        ):
+            self._schedule_p2_wake()
+            if sender_id != self.bot_id:
+                return
+
+        # 3. Strict incoming bot message guard
         if not authorised_bot_message(
             chat_id=chat_id,
             sender_id=sender_id,
@@ -196,14 +266,25 @@ class TelegramGateway:
             return
 
         # 4. Pre-coalesce triage
-        pre = classify_message(text, buttons=msg.buttons, known_questions=self._known_questions_map())
-        if pre.category in {MessageCategory.NEW_QUESTION, MessageCategory.QUESTION_CONTINUATION}:
-            self._coalesce_buffer.setdefault(chat_id, []).append(msg)
-            old_timer = self._coalesce_timers.get(chat_id)
-            if old_timer and not old_timer.done():
-                old_timer.cancel()
-            self._coalesce_timers[chat_id] = asyncio.create_task(self._flush_after_delay(chat_id))
-            return
+        if not self._is_submit_in_p2_redirect(text):
+            pre = classify_message(text, buttons=msg.buttons, known_questions=self._known_questions_map())
+            if pre.category == MessageCategory.NEW_QUESTION:
+                # Never merge two distinct NEW_QUESTION messages sent back-to-back
+                if self._coalesce_buffer.get(chat_id):
+                    old_timer = self._coalesce_timers.get(chat_id)
+                    if old_timer and not old_timer.done():
+                        old_timer.cancel()
+                    await self._flush_coalesced(chat_id)
+                self._coalesce_buffer.setdefault(chat_id, []).append(msg)
+                self._coalesce_timers[chat_id] = asyncio.create_task(self._flush_after_delay(chat_id))
+                return
+            if pre.category == MessageCategory.QUESTION_CONTINUATION:
+                self._coalesce_buffer.setdefault(chat_id, []).append(msg)
+                old_timer = self._coalesce_timers.get(chat_id)
+                if old_timer and not old_timer.done():
+                    old_timer.cancel()
+                self._coalesce_timers[chat_id] = asyncio.create_task(self._flush_after_delay(chat_id))
+                return
 
         # Flush any buffered prompt first so menus/acks never merge into it
         await self._flush_coalesced(chat_id)
@@ -233,10 +314,14 @@ class TelegramGateway:
         if self.store.get_message_decision(chat_id, msg_id) is not None:
             return
 
+        content_hash = compute_content_hash(combined_text)
+        if self._is_submit_in_p2_redirect(combined_text):
+            await self._handle_submit_in_p2_redirect(chat_id, msgs, content_hash)
+            return
+
         known = self._known_questions_map()
         parsed = classify_message(combined_text, buttons=primary.buttons, known_questions=known)
         cls_source = "deterministic"
-        content_hash = compute_content_hash(combined_text)
 
         if parsed.category == MessageCategory.UNKNOWN_MESSAGE:
             cached = self.store.get_cached_classification(content_hash)
@@ -267,6 +352,15 @@ class TelegramGateway:
                     reason=parsed.ai_reason,
                 )
 
+        if (
+            parsed.category == MessageCategory.NEW_QUESTION
+            and self.me_name
+            and f"{self.me_name.lower()}: correct" in combined_text.lower()
+        ):
+            parsed.category = MessageCategory.QUESTION_ALREADY_ANSWERED
+            parsed.already_answered = True
+            parsed.recorded_answer = "Correct"
+
         existing_q = known.get(parsed.question_key) if parsed.question_key else None
         correlated_q = None
         if parsed.category in {MessageCategory.ANSWER_RECORDED, MessageCategory.ANSWER_ACCEPTED, MessageCategory.ANSWER_REJECTED}:
@@ -285,6 +379,47 @@ class TelegramGateway:
             existing_question=existing_q,
             correlated_question=correlated_q,
         )
+
+        if decision in {ActionDecision.SOLVE_AND_SUBMIT, ActionDecision.SOLVE_AND_RETRY} and self._is_private_chat_redirect_prompt(
+            chat_id, combined_text
+        ):
+            decision = ActionDecision.NO_REPLY
+            label = parsed.slug or parsed.canonical_title or "task"
+            explanation = f"Group prompt ({label}) requires opening in private DM; handing off to TDS IITM DM."
+            for m in msgs:
+                self.store.save_message_decision(
+                    chat_id,
+                    int(m.id),
+                    content_hash=content_hash,
+                    category=parsed.category.value,
+                    decision=decision.value,
+                    question_key=parsed.question_key,
+                    explanation=explanation,
+                    classification_source=cls_source,
+                )
+            await self._send_private_log(f"[P2_GROUP -> DM_HANDOFF] {explanation}")
+            handoff_key = parsed.question_key or label
+            now_ep = time.time()
+            if (
+                not self.config.dry_run
+                and not self.store.is_paused()
+                and (existing_q is None or existing_q.get("status") in {"DISCOVERED", "UNANSWERED"})
+                and (now_ep - self._dm_handoff_epochs.get(handoff_key, 0.0)) >= 60.0
+            ):
+                self._dm_handoff_epochs[handoff_key] = now_ep
+                dm_cmd = f"/open {parsed.slug}" if parsed.slug else "/games"
+                try:
+                    await self.client.send_message(self.bot_id, dm_cmd)
+                except Exception:
+                    pass
+            return
+
+        if decision in {ActionDecision.SOLVE_AND_SUBMIT, ActionDecision.SOLVE_AND_RETRY} and self._is_manual_only_task(
+            parsed.canonical_title, combined_text
+        ):
+            decision = ActionDecision.NO_REPLY
+            label = parsed.canonical_title or parsed.question_key or "manual task"
+            explanation = f"Skipped manual-only game ({label}) per policy. Please handle manually."
 
         # Save decisions for all coalesced message IDs so replays are idempotent
         for m in msgs:
@@ -346,6 +481,61 @@ class TelegramGateway:
                 # Download any media attachments into a staging folder keyed by task id
                 await self._stage_media(tid, msgs)
 
+    async def _handle_submit_in_p2_redirect(self, chat_id: int, msgs: list[Any], content_hash: str) -> None:
+        """Handle 'Submit in your P2 group.' feedback by forwarding the last DM answer to P2 group."""
+        explanation = "Bot indicated answer must be submitted in P2 group; forwarding last verified submission."
+        for m in msgs:
+            self.store.save_message_decision(
+                chat_id,
+                int(m.id),
+                content_hash=content_hash,
+                category=MessageCategory.ANSWER_REJECTED.value,
+                decision=ActionDecision.NO_REPLY.value,
+                question_key=None,
+                explanation=explanation,
+                classification_source="deterministic_p2_redirect",
+            )
+
+        if self.config.tds_p2_group_id is None:
+            await self._send_private_log("[P2_REDIRECT] Bot asked to submit in P2 group, but TDS_P2_GROUP_ID is unset.")
+            return
+
+        with self.store.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT id, question_key, answer, question FROM tasks
+                WHERE chat_id = ? AND status IN ('submitted', 'submission_unknown') AND answer IS NOT NULL
+                ORDER BY id DESC LIMIT 1
+                """,
+                (chat_id,),
+            ).fetchone()
+
+        if row is None or not row["answer"]:
+            await self._send_private_log("[P2_REDIRECT] No recent DM submission found to forward to P2 group.")
+            return
+
+        parsed_prev = classify_message(str(row["question"] or ""))
+        forward_text = format_submission_text(
+            str(row["answer"]),
+            parsed_prev.submission_prefix,
+            mention_bot=self.bot_username,
+        )
+        violations = scan_text_for_violations(forward_text, channel="outbound", registered_secrets=self.secrets)
+        if violations:
+            await self._send_private_log(f"[P2_REDIRECT BLOCKED] {violations}")
+            return
+
+        if self.config.dry_run or self.store.is_paused():
+            await self._send_private_log(f"[DRY_RUN P2_REDIRECT] Would forward to P2 group:\n{forward_text}")
+            return
+
+        assert self.policy is not None
+        self.policy.validate_task_destination(self.config.tds_p2_group_id)
+        sent = await self.client.send_message(self.config.tds_p2_group_id, forward_text)
+        q_key = str(row["question_key"] or "")
+        self.store.record_outbound_message(q_key, self.config.tds_p2_group_id, int(sent.id), task_id=int(row["id"]))
+        await self._send_private_log(f"[P2_REDIRECT -> SENT_TO_P2_GROUP]\n{forward_text}")
+
     async def _stage_media(self, task_id: int, msgs: list[Any]) -> None:
         stage_dir = self.config.data_dir / "attachments" / str(task_id)
         for idx, m in enumerate(msgs):
@@ -371,6 +561,14 @@ class TelegramGateway:
                     manual_protected=True,
                 )
             elif entry.is_not_attempted and not entry.is_closed and entry.open_button_text:
+                if self._is_manual_only_task(entry.title, entry.status_line):
+                    norm_title = entry.title.strip().lower()
+                    if norm_title not in self._notified_manual_titles:
+                        self._notified_manual_titles.add(norm_title)
+                        await self._send_private_log(
+                            f"[MANUAL_GAME] `{entry.title}` is open/not attempted — skipped auto-open so you can handle it manually."
+                        )
+                    continue
                 to_open.append(entry.open_button_text)
 
         if self.config.dry_run or self.store.is_paused() or not to_open:
@@ -414,6 +612,77 @@ class TelegramGateway:
 
             await asyncio.sleep(2.0)
 
+    async def _read_p2_group_messages(self, limit: int = 20) -> list[dict[str, Any]]:
+        if self.config.tds_p2_group_id is None:
+            return []
+        rows: list[dict[str, Any]] = []
+        async for m in self.client.iter_messages(self.config.tds_p2_group_id, limit=limit):
+            txt = (getattr(m, "raw_text", None) or "").strip()
+            if not txt:
+                continue
+            sender_name = "member"
+            try:
+                sender = await m.get_sender()
+                if sender is not None:
+                    first = getattr(sender, "first_name", None) or ""
+                    last = getattr(sender, "last_name", None) or ""
+                    uname = getattr(sender, "username", None) or ""
+                    sender_name = f"{first} {last}".strip() or uname or str(getattr(sender, "id", "member"))
+            except Exception:
+                pass
+            rows.append(
+                {
+                    "sender": sender_name,
+                    "text": txt,
+                    "date": m.date.isoformat() if getattr(m, "date", None) else "",
+                }
+            )
+        rows.reverse()
+        return rows
+
+    async def _send_p2_group_message(self, text: str) -> dict[str, Any]:
+        if self.config.tds_p2_group_id is None or self.policy is None:
+            return {"ok": False, "error": "TDS_P2_GROUP_ID not configured"}
+        self.policy.validate_task_destination(self.config.tds_p2_group_id)
+        violations = scan_text_for_violations(text, channel="p2_group", registered_secrets=self.secrets)
+        if violations:
+            return {"ok": False, "error": f"Blocked secret/PII violation: {violations}"}
+        if self.config.dry_run:
+            await self._send_private_log(f"[DRY_RUN P2_GROUP] Would post to P2 group:\n{text}")
+            return {"ok": True, "dry_run": True}
+        sent = await self.client.send_message(self.config.tds_p2_group_id, text)
+        await self._send_private_log(f"[P2_GROUP_SENT] {text}")
+        return {"ok": True, "message_id": int(sent.id)}
+
+    def _schedule_p2_wake(self) -> None:
+        if self._p2_wake_timer and not self._p2_wake_timer.done():
+            self._p2_wake_timer.cancel()
+        self._p2_wake_timer = asyncio.create_task(self._wake_waiting_p2_after_delay())
+
+    async def _wake_waiting_p2_after_delay(self) -> None:
+        try:
+            await asyncio.sleep(2.5)
+        except asyncio.CancelledError:
+            return
+        if self.store.is_paused():
+            return
+        with self.store.connect() as conn:
+            waiting = conn.execute(
+                "SELECT question_key FROM questions WHERE status = 'WAITING_P2' AND manual_protected = 0"
+            ).fetchall()
+            if not waiting:
+                return
+            for row in waiting:
+                qk = str(row["question_key"])
+                conn.execute(
+                    "UPDATE tasks SET status = 'pending', updated_at = datetime('now') WHERE question_key = ? AND status = 'waiting_p2'",
+                    (qk,),
+                )
+                conn.execute(
+                    "UPDATE questions SET status = 'UNANSWERED', updated_at = datetime('now') WHERE question_key = ? AND status = 'WAITING_P2'",
+                    (qk,),
+                )
+
     async def _execute_task(self, task: dict[str, Any]) -> None:
         task_id = int(task["id"])
         chat_id = int(task["chat_id"])
@@ -429,14 +698,50 @@ class TelegramGateway:
         attachments = sorted(attach_dir.iterdir()) if attach_dir.exists() else []
         parsed = classify_message(task["question"])
 
+        p2_reader = self._read_p2_group_messages if self.config.tds_p2_group_id is not None else None
+        share_key = q_key or f"task:{task_id}"
+        previously_posted = self.p2_share_guard.previously_posted(share_key)
+
+        async def _tracked_p2_sender(txt: str) -> dict[str, Any]:
+            allowed, reason = self.p2_share_guard.check_allowed(share_key, txt)
+            if not allowed:
+                return {"ok": False, "error": reason}
+            res = await self._send_p2_group_message(txt)
+            if res.get("ok"):
+                self.p2_share_guard.record_sent(share_key, txt)
+            return res
+
+        p2_sender = _tracked_p2_sender if self.config.tds_p2_group_id is not None else None
+
         outcome = await self.solver.solve(
             task_id=task_id,
             question_text=task["question"],
             submission_prefix=parsed.submission_prefix or (q_row.get("submission_prefix") if q_row else None),
             feedback=q_row.get("feedback") if q_row else None,
             attachment_paths=attachments,
+            p2_group_reader=p2_reader,
+            p2_group_sender=p2_sender,
+            previously_posted=previously_posted,
         )
         shutil.rmtree(attach_dir, ignore_errors=True)
+
+        if outcome.deferred:
+            with self.store.connect() as conn:
+                conn.execute(
+                    "UPDATE tasks SET status = 'waiting_p2', error = ?, updated_at = datetime('now') WHERE id = ?",
+                    (outcome.reasoning[:400], task_id),
+                )
+                if q_key:
+                    conn.execute(
+                        "UPDATE questions SET status = 'WAITING_P2', updated_at = datetime('now') WHERE question_key = ?",
+                        (q_key,),
+                    )
+            if q_key not in self._notified_defer_keys:
+                self._notified_defer_keys.add(q_key)
+                await self._send_private_log(
+                    f"[WAITING_P2] Task #{task_id} ({q_key}) paused silently until teammates reply in P2 group: {outcome.reasoning}"
+                )
+            return
 
         if not outcome.ok:
             with self.store.connect() as conn:
@@ -469,26 +774,38 @@ class TelegramGateway:
 
         # Live submission with submission_unknown crash guard
         assert self.policy is not None
-        self.policy.validate_task_destination(chat_id)
+        dest_chat_id = (
+            self.config.tds_p2_group_id
+            if outcome.target_chat == "p2_group" and self.config.tds_p2_group_id is not None
+            else chat_id
+        )
+        self.policy.validate_task_destination(dest_chat_id)
+        outbound_text = outcome.formatted_message
+        if dest_chat_id == self.config.tds_p2_group_id and self.bot_username:
+            outbound_text = format_submission_text(
+                outcome.formatted_message,
+                parsed.submission_prefix or (q_row.get("submission_prefix") if q_row else None),
+                mention_bot=self.bot_username,
+            )
         reply_to = int(q_row["reply_target_msg_id"]) if (q_row and q_row.get("reply_target_msg_id")) else int(task["message_id"])
 
         with self.store.connect() as conn:
             conn.execute(
                 "UPDATE tasks SET status = 'submission_unknown', answer = ?, verified = 1 WHERE id = ?",
-                (outcome.formatted_message, task_id),
+                (outbound_text, task_id),
             )
             if q_key:
                 conn.execute(
                     "UPDATE questions SET status = 'SUBMISSION_UNKNOWN', answer = ?, attempt_count = attempt_count + 1 WHERE question_key = ?",
-                    (outcome.formatted_message, q_key),
+                    (outbound_text, q_key),
                 )
 
         sent = await self.client.send_message(
-            chat_id,
-            outcome.formatted_message,
-            reply_to=reply_to if reply_to > 0 else None,
+            dest_chat_id,
+            outbound_text,
+            reply_to=reply_to if (dest_chat_id == chat_id and reply_to > 0) else None,
         )
-        self.store.record_outbound_message(q_key, chat_id, int(sent.id), task_id=task_id)
+        self.store.record_outbound_message(q_key, dest_chat_id, int(sent.id), task_id=task_id)
 
         with self.store.connect() as conn:
             conn.execute("UPDATE tasks SET status = 'submitted' WHERE id = ?", (task_id,))
@@ -496,8 +813,8 @@ class TelegramGateway:
                 conn.execute("UPDATE questions SET status = 'SUBMISSION_PENDING' WHERE question_key = ?", (q_key,))
 
         await self._send_private_log(
-            f"SUBMITTED task #{task_id} via {outcome.provider}/{outcome.model} "
-            f"in {outcome.duration_seconds:.1f}s:\n{outcome.formatted_message}"
+            f"SUBMITTED task #{task_id} to chat={dest_chat_id} via {outcome.provider}/{outcome.model} "
+            f"in {outcome.duration_seconds:.1f}s:\n{outbound_text}"
         )
 
     async def stop(self) -> None:

@@ -23,6 +23,7 @@ class OwnerCommandRunner:
         cancel_active_tasks: Callable[[], Awaitable[int]],
         project_root: Path,
         registered_secrets: tuple[str, ...] = (),
+        list_groups: Optional[Callable[[], Awaitable[str]]] = None,
     ) -> None:
         self.store = store
         self.dry_run = dry_run
@@ -30,6 +31,7 @@ class OwnerCommandRunner:
         self.cancel_active_tasks = cancel_active_tasks
         self.project_root = project_root
         self.registered_secrets = registered_secrets
+        self.list_groups = list_groups
         self._selftest_lock = asyncio.Lock()
 
     async def handle(self, text: str) -> Optional[str]:
@@ -42,6 +44,7 @@ class OwnerCommandRunner:
             return (
                 "Owner commands (1-member logs group only):\n"
                 "!status — paused/dry-run state & question counts\n"
+                "!status groups — list your Telegram groups & chat IDs\n"
                 "!health — uptime & connectivity\n"
                 "!stats — task & attempt breakdown\n"
                 "!history — last 5 tracked questions\n"
@@ -61,7 +64,15 @@ class OwnerCommandRunner:
 
         if cmd == "!health":
             st = self.get_runtime_status()
-            return f"Health OK | paused={st.get('paused')} | dry_run={self.dry_run} | bot_id={st.get('bot_id')}"
+            return (
+                f"Health OK | paused={st.get('paused')} | dry_run={self.dry_run} "
+                f"| bot_id={st.get('bot_id')} | p2_group_id={st.get('p2_group_id')}"
+            )
+
+        if cmd == "!status" and len(parts) > 1 and parts[1].lower() == "groups":
+            if self.list_groups is None:
+                return "Group listing not available."
+            return await self.list_groups()
 
         if cmd in {"!status", "!stats"}:
             with self.store.connect() as conn:
