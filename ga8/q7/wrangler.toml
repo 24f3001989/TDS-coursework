@@ -1,0 +1,8 @@
+name = "tds-ga8-q7-merkle"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tds-ga8-q7-merkle-db"
+database_id = "9e4efec6-340f-4bf9-8923-53520c259d56"
