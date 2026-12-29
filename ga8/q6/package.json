@@ -1,0 +1,8 @@
+{
+  "name": "tds-ga8-q6-ledger",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test.js"
+  }
+}

@@ -1,0 +1,8 @@
+name = "tds-ga8-q6-ledger"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tds-ga8-q6-ledger-db"
+database_id = "17c2b2a1-313b-4236-9a8f-7a727b9ffe1c"
